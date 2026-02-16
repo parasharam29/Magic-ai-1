@@ -1,0 +1,66 @@
+import streamlit as st
+import cv2
+import numpy as np
+from PIL import Image
+import io
+import sqlite3
+import bcrypt
+
+# --- 1. DATABASE LOGIC ---
+def init_db():
+    conn = sqlite3.connect('artify_pro.db')
+    c = conn.cursor()
+    c.execute('CREATE TABLE IF NOT EXISTS users (email TEXT PRIMARY KEY, password TEXT)')
+    conn.commit()
+    conn.close()
+
+def hash_pass(password):
+    return bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
+
+def check_pass(password, hashed):
+    return bcrypt.checkpw(password.encode(), hashed.encode())
+st.set_page_config(page_title="Artify AI", layout="centered")
+init_db()
+
+st.markdown("""
+    <style>
+    .stApp { background: radial-gradient(circle at center, #1e0b36, #000000); color: white; }
+    .glass-panel { background: rgba(255, 255, 255, 0.05); backdrop-filter: blur(20px); border-radius: 25px; border: 1px solid rgba(255, 255, 255, 0.1); padding: 35px; text-align: center; }
+    .main-title { font-size: 3rem; font-weight: 900; font-style: italic; color: white; margin-bottom: 0px; }
+    .stButton>button { width: 100%; border-radius: 12px; height: 3.5em; background: #a855f7; color: white; font-weight: bold; border: none; }
+    .google-btn { background: white; color: black; border-radius: 12px; padding: 10px; font-weight: bold; display: flex; align-items: center; justify-content: center; margin-bottom: 15px; cursor: pointer;}
+    </style>
+    """, unsafe_allow_html=True)
+
+if 'auth' not in st.session_state: st.session_state.auth = False
+
+# --- 4. AUTH VIEW ---
+if not st.session_state.auth:
+    st.markdown('<div class="glass-panel">', unsafe_allow_html=True)
+    st.markdown('<h1 class="main-title">Artify AI</h1>', unsafe_allow_html=True)
+    st.markdown('<p style="color:#888; margin-bottom:25px;">Turn your reality into Art</p>', unsafe_allow_html=True)
+    
+    st.markdown('<div class="google-btn"><img src="https://www.gstatic.com/images/branding/product/1x/gsa_512dp.png" width="18" style="margin-right:10px;"> Continue with Google</div>', unsafe_allow_html=True)
+    
+    auth_tabs = st.tabs(["Sign In", "Sign Up"])
+    with auth_tabs[0]:
+        email = st.text_input("Email", key="l_email")
+        pwd = st.text_input("Password", type="password", key="l_pwd")
+        if st.button("Sign In"):
+            conn = sqlite3.connect('artify_pro.db')
+            res = conn.execute("SELECT password FROM users WHERE email=?", (email,)).fetchone()
+            if res and check_pass(pwd, res[0]):
+                st.session_state.auth = True
+                st.rerun()
+            else: st.error("Wrong email or password")
+    with auth_tabs[1]:
+        n_email = st.text_input("New Email", key="s_email")
+        n_pwd = st.text_input("New Password", type="password", key="s_pwd")
+        if st.button("Create Account"):
+            try:
+                conn = sqlite3.connect('artify_pro.db')
+                conn.execute("INSERT INTO users VALUES (?,?)", (n_email, hash_pass(n_pwd)))
+                conn.commit()
+                st.success("Account Created! Please Sign In.")
+            except: st.error("User already exists")
+    st.markdown('</div>', unsafe_allow_html=True)
