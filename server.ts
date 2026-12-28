@@ -6,54 +6,57 @@ import cors from 'cors';
 import cookieParser from 'cookie-parser';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
-import Database from 'better-sqlite3';
 import dotenv from 'dotenv';
+import { Pool } from 'pg';
+import { randomUUID } from 'crypto';
 
 dotenv.config();
 
-const JWT_SECRET =
-  process.env.JWT_SECRET || 'development-only-secret';
-
+const JWT_SECRET = process.env.JWT_SECRET;
 const PORT = Number(process.env.PORT) || 3000;
 
-const db = new Database('database.sqlite');
+if (!process.env.DATABASE_URL) {
+  throw new Error('DATABASE_URL is missing');
+}
 
-// Initialize Database
-db.pragma('foreign_keys = ON');
+if (!JWT_SECRET) {
+  throw new Error('JWT_SECRET is missing');
+}
 
-db.exec(`
-  CREATE TABLE IF NOT EXISTS users (
-    id TEXT PRIMARY KEY,
-    email TEXT UNIQUE,
-    password TEXT,
-    displayName TEXT,
-    createdAt DATETIME DEFAULT CURRENT_TIMESTAMP
-  );
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: { rejectUnauthorized: false }
+});
 
-  CREATE TABLE IF NOT EXISTS transformations (
-    id TEXT PRIMARY KEY,
-    userId TEXT,
-    type TEXT,
-    originalUrl TEXT,
-    transformedUrl TEXT,
-    style TEXT,
-    styleDescription TEXT,
-    config TEXT,
-    createdAt DATETIME DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY(userId) REFERENCES users(id)
-  );
-`);
+async function initializeDatabase() {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS users (
+      id TEXT PRIMARY KEY,
+      email TEXT UNIQUE,
+      password TEXT,
+      "displayName" TEXT,
+      "createdAt" TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
 
-// Ensure columns exist if table was created before
-try {
-  db.exec('ALTER TABLE transformations ADD COLUMN styleDescription TEXT');
-} catch {}
+    CREATE TABLE IF NOT EXISTS transformations (
+      id TEXT PRIMARY KEY,
+      "userId" TEXT REFERENCES users(id),
+      type TEXT,
+      "originalUrl" TEXT,
+      "transformedUrl" TEXT,
+      style TEXT,
+      "styleDescription" TEXT,
+      config TEXT,
+      "createdAt" TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+  `);
 
-try {
-  db.exec('ALTER TABLE transformations ADD COLUMN config TEXT');
-} catch {}
+  console.log('Neon database connected successfully');
+}
 
 async function startServer() {
+  await initializeDatabase();
+
   const app = express();
 
   app.use(express.json({ limit: '50mb' }));
@@ -66,7 +69,6 @@ async function startServer() {
 
   app.use(cookieParser());
 
-  // Auth Middleware
   const authenticateToken = (req: any, res: any, next: any) => {
     const token = req.cookies.token;
 
@@ -74,7 +76,7 @@ async function startServer() {
       return res.status(401).json({ error: 'Unauthorized' });
     }
 
-    jwt.verify(token, JWT_SECRET, (err: any, user: any) => {
+    jwt.verify(token, JWT_SECRET!, (err: any, user: any) => {
       if (err) {
         return res.status(403).json({ error: 'Forbidden' });
       }
@@ -84,7 +86,7 @@ async function startServer() {
     });
   };
 
-  // Auth Routes
+  // Signup
   app.post('/api/auth/signup', async (req, res) => {
     const { email, password, name } = req.body;
 
@@ -96,17 +98,17 @@ async function startServer() {
       }
 
       const hashedPassword = await bcrypt.hash(password, 10);
-      const id = Math.random().toString(36).substring(2, 15);
+      const id = randomUUID();
 
-      const stmt = db.prepare(
-        'INSERT INTO users (id, email, password, displayName) VALUES (?, ?, ?, ?)'
+      await pool.query(
+        `INSERT INTO users (id, email, password, "displayName")
+         VALUES ($1, $2, $3, $4)`,
+        [id, email, hashedPassword, name]
       );
-
-      stmt.run(id, email, hashedPassword, name);
 
       const token = jwt.sign(
         { id, email, displayName: name },
-        JWT_SECRET
+        JWT_SECRET!
       );
 
       res.cookie('token', token, {
@@ -120,27 +122,28 @@ async function startServer() {
       });
 
     } catch (err: any) {
-      if (err.message?.includes('UNIQUE constraint failed')) {
+      if (err.code === '23505') {
         return res.status(400).json({
           error: 'Email already in use'
         });
       }
 
       console.error('Signup error:', err);
-
-      res.status(500).json({
-        error: 'Failed to create account'
-      });
+      res.status(500).json({ error: 'Failed to create account' });
     }
   });
 
+  // Login
   app.post('/api/auth/login', async (req, res) => {
     const { email, password } = req.body;
 
     try {
-      const user = db.prepare(
-        'SELECT * FROM users WHERE email = ?'
-      ).get(email) as any;
+      const result = await pool.query(
+        'SELECT * FROM users WHERE email = $1',
+        [email]
+      );
+
+      const user = result.rows[0];
 
       if (!user || !(await bcrypt.compare(password, user.password))) {
         return res.status(401).json({
@@ -154,7 +157,7 @@ async function startServer() {
           email: user.email,
           displayName: user.displayName
         },
-        JWT_SECRET
+        JWT_SECRET!
       );
 
       res.cookie('token', token, {
@@ -173,13 +176,11 @@ async function startServer() {
 
     } catch (err) {
       console.error('Login error:', err);
-
-      res.status(500).json({
-        error: 'Login failed'
-      });
+      res.status(500).json({ error: 'Login failed' });
     }
   });
 
+  // Current user
   app.get('/api/auth/me', (req, res) => {
     const token = req.cookies.token;
 
@@ -187,7 +188,7 @@ async function startServer() {
       return res.json({ user: null });
     }
 
-    jwt.verify(token, JWT_SECRET, (err: any, decoded: any) => {
+    jwt.verify(token, JWT_SECRET!, (err: any, decoded: any) => {
       if (err) {
         return res.json({ user: null });
       }
@@ -196,6 +197,7 @@ async function startServer() {
     });
   });
 
+  // Logout
   app.post('/api/auth/logout', (req, res) => {
     res.clearCookie('token', {
       httpOnly: true,
@@ -206,109 +208,138 @@ async function startServer() {
     res.json({ success: true });
   });
 
-  // Transformation Routes
-  app.get('/api/transformations', authenticateToken, (req: any, res) => {
-    const rows = db.prepare(
-      'SELECT * FROM transformations WHERE userId = ? ORDER BY createdAt DESC'
-    ).all(req.user.id);
+  // Get transformations
+  app.get('/api/transformations', authenticateToken, async (req: any, res) => {
+    try {
+      const result = await pool.query(
+        `SELECT * FROM transformations
+         WHERE "userId" = $1
+         ORDER BY "createdAt" DESC`,
+        [req.user.id]
+      );
 
-    res.json(rows);
-  });
-
-  app.post('/api/transformations', authenticateToken, (req: any, res) => {
-    const {
-      type,
-      originalUrl,
-      transformedUrl,
-      style,
-      styleDescription,
-      config
-    } = req.body;
-
-    const id = Math.random().toString(36).substring(2, 15);
-    const configStr = config ? JSON.stringify(config) : null;
-
-    const stmt = db.prepare(`
-      INSERT INTO transformations
-      (id, userId, type, originalUrl, transformedUrl, style, styleDescription, config)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-
-    stmt.run(
-      id,
-      req.user.id,
-      type,
-      originalUrl,
-      transformedUrl,
-      style,
-      styleDescription,
-      configStr
-    );
-
-    res.json({
-      id,
-      type,
-      originalUrl,
-      transformedUrl,
-      style,
-      styleDescription,
-      config
-    });
-  });
-
-  app.delete('/api/transformations/:id', authenticateToken, (req: any, res) => {
-    const stmt = db.prepare(
-      'DELETE FROM transformations WHERE id = ? AND userId = ?'
-    );
-
-    const result = stmt.run(req.params.id, req.user.id);
-
-    if (result.changes === 0) {
-      return res.status(404).json({ error: 'Not found' });
+      res.json(result.rows);
+    } catch (err) {
+      console.error('Fetch transformations error:', err);
+      res.status(500).json({ error: 'Failed to fetch transformations' });
     }
-
-    res.json({ success: true });
   });
 
-  // Profile Update
+  // Save transformation
+  app.post('/api/transformations', authenticateToken, async (req: any, res) => {
+    try {
+      const {
+        type,
+        originalUrl,
+        transformedUrl,
+        style,
+        styleDescription,
+        config
+      } = req.body;
+
+      const id = randomUUID();
+      const configStr = config ? JSON.stringify(config) : null;
+
+      await pool.query(
+        `INSERT INTO transformations
+        (id, "userId", type, "originalUrl", "transformedUrl",
+         style, "styleDescription", config)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+        [
+          id,
+          req.user.id,
+          type,
+          originalUrl,
+          transformedUrl,
+          style,
+          styleDescription,
+          configStr
+        ]
+      );
+
+      res.json({
+        id,
+        type,
+        originalUrl,
+        transformedUrl,
+        style,
+        styleDescription,
+        config
+      });
+    } catch (err) {
+      console.error('Save transformation error:', err);
+      res.status(500).json({ error: 'Failed to save transformation' });
+    }
+  });
+
+  // Delete transformation
+  app.delete('/api/transformations/:id', authenticateToken, async (req: any, res) => {
+    try {
+      const result = await pool.query(
+        `DELETE FROM transformations
+         WHERE id = $1 AND "userId" = $2`,
+        [req.params.id, req.user.id]
+      );
+
+      if (result.rowCount === 0) {
+        return res.status(404).json({ error: 'Not found' });
+      }
+
+      res.json({ success: true });
+    } catch (err) {
+      console.error('Delete transformation error:', err);
+      res.status(500).json({ error: 'Failed to delete transformation' });
+    }
+  });
+
+  // Update profile
   app.put('/api/auth/profile', authenticateToken, async (req: any, res) => {
     const { displayName, email, password } = req.body;
     const userId = req.user.id;
 
     try {
-      if (displayName) {
-        db.prepare(
-          'UPDATE users SET displayName = ? WHERE id = ?'
-        ).run(displayName, userId);
-      }
-
       if (email) {
-        const existingUser = db.prepare(
-          'SELECT id FROM users WHERE email = ? AND id != ?'
-        ).get(email, userId);
+        const existingUser = await pool.query(
+          'SELECT id FROM users WHERE email = $1 AND id != $2',
+          [email, userId]
+        );
 
-        if (existingUser) {
+        if (existingUser.rows.length > 0) {
           return res.status(400).json({
             error: 'Email already in use'
           });
         }
+      }
 
-        db.prepare(
-          'UPDATE users SET email = ? WHERE id = ?'
-        ).run(email, userId);
+      if (displayName) {
+        await pool.query(
+          'UPDATE users SET "displayName" = $1 WHERE id = $2',
+          [displayName, userId]
+        );
+      }
+
+      if (email) {
+        await pool.query(
+          'UPDATE users SET email = $1 WHERE id = $2',
+          [email, userId]
+        );
       }
 
       if (password) {
         const hashedPassword = await bcrypt.hash(password, 10);
 
-        db.prepare(
-          'UPDATE users SET password = ? WHERE id = ?'
-        ).run(hashedPassword, userId);
+        await pool.query(
+          'UPDATE users SET password = $1 WHERE id = $2',
+          [hashedPassword, userId]
+        );
       }
 
-      const updatedUser = db.prepare(
-        'SELECT id, email, displayName FROM users WHERE id = ?'
-      ).get(userId) as any;
+      const result = await pool.query(
+        'SELECT id, email, "displayName" FROM users WHERE id = $1',
+        [userId]
+      );
+
+      const updatedUser = result.rows[0];
 
       const token = jwt.sign(
         {
@@ -316,7 +347,7 @@ async function startServer() {
           email: updatedUser.email,
           displayName: updatedUser.displayName
         },
-        JWT_SECRET
+        JWT_SECRET!
       );
 
       res.cookie('token', token, {
@@ -327,16 +358,17 @@ async function startServer() {
 
       res.json({ user: updatedUser });
 
-    } catch (error) {
-      console.error('Profile update error:', error);
+    } catch (err: any) {
+      if (err.code === '23505') {
+        return res.status(400).json({ error: 'Email already in use' });
+      }
 
-      res.status(500).json({
-        error: 'Failed to update profile'
-      });
+      console.error('Profile update error:', err);
+      res.status(500).json({ error: 'Failed to update profile' });
     }
   });
 
-  // Frontend Configuration
+  // Frontend
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -344,7 +376,6 @@ async function startServer() {
     });
 
     app.use(vite.middlewares);
-
   } else {
     const distPath = path.resolve(process.cwd(), 'dist');
 
@@ -355,7 +386,6 @@ async function startServer() {
     });
   }
 
-  // Start Server
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server running on port ${PORT}`);
   });
